@@ -3640,6 +3640,7 @@ void TryEnter()
    if(gHalted){ gEntryBlock="halted (daily loss)"; return; }
    if(InpMaxTradesPerDay>0 && gTradesToday>=InpMaxTradesPerDay){ gEntryBlock="max trades/day"; return; }
    if(InpMaxSpreadPoints>0){ long sp=(long)SymbolInfoInteger(_Symbol,SYMBOL_SPREAD); if(sp>InpMaxSpreadPoints){ gEntryBlock="spread "+IntegerToString((int)sp); return; } }
+   if(!TradingAllowed()){ gEntryBlock="market closed / trading disabled"; return; }   // never attempt an entry OR a flip-close while the market is shut
 
    int ownDir=OwnPositionDir();
    if(ownDir!=0 && ownDir!=dir){
@@ -3739,10 +3740,23 @@ void TryEnter()
          if(PositionGetInteger(POSITION_MAGIC)==(long)InpMagic && PositionGetString(POSITION_SYMBOL)==_Symbol){
             double psl=PositionGetDouble(POSITION_SL);
             double _openP=PositionGetDouble(POSITION_PRICE_OPEN);
-            double _tp1net=!naf(ctx_netTarget)?ctx_netTarget:ctx_attractorPx;   // FU/Network target for partial
-            //--- recursion-size-aware partial: bank sooner when compressed (move is quick) ---
-            if(!naf(_tp1net)){ double pf=PartialFrac(); _tp1net=_openP+(_tp1net-_openP)*pf; }
-            MgRegister(pt,psl,_tp1net,dir);
+            //--- TP1 for the partial MUST sit on the PROFIT side of entry, a sensible distance away.
+            //--- BUG FIX: an FU/Network attractor that printed on the WRONG side of entry used to make the
+            //--- partial-close condition true the instant the trade opened, scratching half the position at a
+            //--- loss (the "open 5, instantly buy 2.5 back" pattern in the log). We now (a) only use the
+            //--- attractor when it is genuinely beyond entry in our favour, (b) otherwise fall back to an
+            //--- RR-based target, and (c) floor it at >=0.25R so it can never trigger at/behind entry. ---
+            double _a=cur_atr; if(_a<=0) _a=10*_Point;
+            double _risk=MathAbs(_openP-psl); if(_risk<=0) _risk=_a;
+            double _pf=PartialFrac();
+            double _net=!naf(ctx_netTarget)?ctx_netTarget:(!naf(ctx_attractorPx)?ctx_attractorPx:0.0);
+            bool   _netOK=(_net!=0.0) && ((dir==1 && _net>_openP) || (dir==-1 && _net<_openP));
+            double _tp1=(_netOK ? _openP+(_net-_openP)*_pf                      // scale a VALID attractor toward entry (bank sooner when compressed)
+                                : _openP+(dir==1? _risk*_pf : -_risk*_pf));      // else an RR-based partial target
+            double _minP=MathMax(MinStopDist()+_Point,_risk*0.25);              // floor: at least 0.25R in profit on the correct side
+            if(dir==1  && _tp1<_openP+_minP) _tp1=_openP+_minP;
+            if(dir==-1 && _tp1>_openP-_minP) _tp1=_openP-_minP;
+            MgRegister(pt,psl,NormPrice(_tp1),dir);
             break;
          }
       }
@@ -3784,9 +3798,35 @@ bool MktClosed()
    }
    return false;
 }
-void ManagePositions()
+//--- is the symbol currently inside a tradable session? (true when the broker publishes no session data) ---
+bool SymbolSessionOpen()
 {
-   if(gMktClosed) return;                 // market is closed -> skip all discretionary order actions until the next bar (server SL/TP still active)
+   MqlDateTime dt; TimeToStruct(TimeCurrent(),dt);
+   ENUM_DAY_OF_WEEK wd=(ENUM_DAY_OF_WEEK)dt.day_of_week;
+   datetime from=0,to=0; int sec=dt.hour*3600+dt.min*60+dt.sec; bool haveData=false;
+   for(int s=0;s<24;s++){
+      if(!SymbolInfoSessionTrade(_Symbol,wd,s,from,to)) break;
+      haveData=true;
+      if(sec>=(int)from && sec<(int)to) return true;
+   }
+   return(!haveData);                     // no published sessions -> do not over-block (retcode back-off still guards)
+}
+//--- hard pre-trade gate: never even ATTEMPT an order while trading is disabled or the market is shut ---
+bool TradingAllowed()
+{
+   if(gMktClosed)                                        return false;   // a previous send already came back 'market closed' this bar
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))      return false;
+   if(!MQLInfoInteger(MQL_TRADE_ALLOWED))                return false;
+   if(!AccountInfoInteger(ACCOUNT_TRADE_ALLOWED))        return false;
+   if(!AccountInfoInteger(ACCOUNT_TRADE_EXPERT))         return false;
+   if(SymbolInfoInteger(_Symbol,SYMBOL_TRADE_MODE)==SYMBOL_TRADE_MODE_DISABLED) return false;
+   if(!SymbolSessionOpen())                              return false;
+   return true;
+}
+//--- onNewBar=true only on the new-bar management pass; trailing updates run ONLY then (kills the every-tick OrderModify storm) ---
+void ManagePositions(const bool onNewBar=false)
+{
+   if(!TradingAllowed()) return;          // market closed / trading disabled -> skip ALL discretionary order actions (server SL/TP still protect the trade); this is what ends the every-tick retry storm
    double atr=cur_atr; if(atr<=0) atr=10*_Point;
    for(int q=PositionsTotal()-1;q>=0;q--){
       ulong tk=PositionGetTicket(q);
@@ -3835,10 +3875,11 @@ void ManagePositions()
          }
       }
 
-      //--- partial close at TP1 ---
+      //--- partial close at TP1 (must be genuinely IN PROFIT and past the validated TP1 -> can never scratch half at entry) ---
       if(InpUsePartial && mi>=0 && !gMgPartialDone[mi] && !naf(gMgTP1[mi])){
-         bool hit=(dir==1? mkt>=gMgTP1[mi] : mkt<=gMgTP1[mi]);
-         if(hit){
+         bool hit     =(dir==1? mkt>=gMgTP1[mi] : mkt<=gMgTP1[mi]);
+         bool inProfit=(dir==1? mkt> openP      : mkt< openP);
+         if(hit && inProfit){
             double closeVol=NormalizeLot(vol*InpPartialPct/100.0);
             if(closeVol>0 && closeVol<vol){
                if(trade.PositionClosePartial(tk,closeVol)){ gMgPartialDone[mi]=true;
@@ -3863,8 +3904,11 @@ void ManagePositions()
          else if(improve && MktClosed()) return;
       }
 
-      //--- trailing (only once we're in the profit zone, so we never trail a fresh trade out) ---
-      if(InpUseTrailing && inProfitZone){
+      //--- trailing: runs ONLY on the new-bar management pass (once per bar) + in the profit zone.
+      //--- BUG FIX: previously this ran on EVERY tick, so during a fast move it fired an OrderModify
+      //--- on essentially every tick (dozens of ~0.2 SL nudges per second in the log). Once-per-bar
+      //--- trailing eliminates that modify storm while still tightening the stop each bar. ---
+      if(InpUseTrailing && inProfitZone && onNewBar){
          double dist=(InpTrailMode==TRAIL_ATR?atr*InpTrailAtrMult:InpTrailPoints*_Point);
          double minD=MinStopDist()+_Point; if(dist<minD) dist=minD;
          double newSL=(dir==1? mkt-dist : mkt+dist);
@@ -3937,7 +3981,7 @@ void OnTick()
          TryEnter();             // evaluate entry on the just-closed bar
          if(InpDebugBlocks && StringFind(gEntryBlock,"ENTERED")<0 && gEntryBlock!="-" && gEntryBlock!="no signal (awaiting Return)")
             Print("[no-entry] ",gEntryBlock,"   | owner ",cur_curveOwner," ",cur_transState," camp ",ctx_campaign," dom ",DoubleToString(cur_domTransfer,0),"%");
-         ManagePositions();      // re-manage with fresh engine state
+         ManagePositions(true);  // re-manage with fresh engine state (NEW BAR pass -> trailing updates happen here, once per bar)
          ShowStatus();
       }
    }
